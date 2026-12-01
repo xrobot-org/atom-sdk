@@ -133,6 +133,8 @@ feedback delay:1
 id:48
 # 这一行显示数据输出是否开启（见下文“停流 / 起流”，firmware_26-11-02 起）
 stream:on
+# 这一行显示角速度零偏跟随是否开启（firmware_26-12-01 起）
+fuse:on
 
 Usage:
         set_delay  [time]  设置发送延时 1=500us
@@ -143,6 +145,7 @@ Usage:
         enable/disable     [accl/gyro/quat/eulr/can/uart]
         fsync              [0: disable 1: rise 2: fall 3: both 4: output]           设置fsync模式
         stop / start       停流 / 起流，不写 flash，起流时刻写入 sync
+        fuse               [on/off] 开关 BMI270 角速度零偏两级跟随（写入 flash，默认开启）
 ```
 
 ## **校准（Calibration）**
@@ -173,15 +176,44 @@ Done.
 # 校准完成
 ```
 
-## **测量零漂**
+### **加速度计校准（`imu1 accel_cal`，firmware_26-12-01 起）**
 
-仅作参考，以实际情况为准
+`firmware_26-12-01` 起，固件通过 `imu1 accel_cal` 对主加速度计（BMI088）进行六参数椭球拟合校准（三轴偏置与比例因子，写入 flash）。未校准芯片若静态加速度模长偏离 1 g 超过 20 mg，`ahrs` 中的 `Tilt` 静止标志（`rest`）不会置位，高动态超量程后的静止一步校正将保持等待状态；完成校准后，六面静态模长均收敛至 1 g 附近，同时可减小大倾角旋转时的稳态倾角偏差。
+
+写入新的加速度计校准参数后，静止水平零位可能产生约 1° 以内的一次性偏移，装调时应同步复核机械零点。
 
 ```shell
+# 1. 预热至温控稳定后开始采集（固件更新会保留已有校准，仅新板或需重校时执行）
+XRobot:/$ imu1 accel_cal start
+Turn the board, hold each pose or turn slowly.
+
+# 2. 缓慢转动或分姿静置模块，覆盖正负六个朝向（每轴需覆盖 ±0.7 g 范围且累积 24 个以上有效块）
+# 过程中可随时查询已采集块数（Chunks）及尚缺方向（Missing）
+XRobot:/$ imu1 accel_cal
+
+# 3. 覆盖完成后求解并保存
+XRobot:/$ imu1 accel_cal solve
+...
+Accepted, run save to write.
+XRobot:/$ imu1 accel_cal save
+Accel calibration saved.
+
+# 若 solve 返回 Refused:（块数不足、方向覆盖不够或残差超限），重新执行 start 补全采集
+# 需要恢复出厂零校准状态时执行：
+XRobot:/$ imu1 accel_cal clear
+```
+
+## **测量零漂**
+
+仅作参考，以实际情况为准。`firmware_26-12-01` 起默认开启静止零偏在线学习（`ahrs zaru on`）；在连续静止窗口内在线零偏会向当前均值收敛，因此使用 `ahrs test` 评估静态校准零漂前应先执行 `ahrs zaru off` 关闭学习，测完后再执行 `ahrs zaru on` 恢复。若云台存在持续慢于约 5 mrad/s 的极慢平稳转动，也可关闭 `ahrs zaru` 避免慢速转动被当作零偏消除。
+
+```shell
+XRobot:/$ ahrs zaru off
 XRobot:/$ ahrs test
 Please keep the device steady, start measurement
 Please wait
 Zero offset:-0.035189°/min
+XRobot:/$ ahrs zaru on
 ```
 
 ## **VOFA+ 可视化数据**
@@ -425,10 +457,18 @@ static void ProcessClassicCanPacket(uint32_t id, uint8_t *data) {
   - 例如：
     - `firmware_25-12-21.elf`
     - `firmware_25-12-28.elf`
-    - `firmware_26-11-02.elf`（最新）
+    - `firmware_26-11-02.elf`
+    - `firmware_26-12-01.elf`（最新）
 
 ### **固件版本记录**
 
+- `firmware_26-12-01.elf`
+  - 姿态解算由固定参数 Madgwick 更换为基于 BasicVQF 结构（参考 MIT 开源 BasicVQF）的 `TiltAHRS`：加速度经坐标变换到近似惯性系并做 20 样本块平均，再通过时间常数 `tau_acc = 6 s` 的两级一阶低通校正倾角，常规工况倾角校正速率上限为 0.5°/s，减少水平加减速与振动对姿态的拖偏。
+  - 新增高动态超量程恢复与静止判定：任一轴角速度达到 30 rad/s 时置位 `clipped`，当块均值角速度降至 5 rad/s 以下时启用 0.5 s 低通快速收敛（若恢复期间达到 34.5 rad/s，快速校正速率上限提升为 `max(2°/s, 误差 / 0.25 s)`）；静止判定条件为加速度模长（0.2 s 低通）在 1 g ± 20 mg 内且块均值角速度低于 0.05 rad/s 连续 1 s，超量程后首次进入静止时执行一步校正并清除 `clipped`。上电前 3 s 不发布姿态、前 6 s 为滑动平均初始化阶段，上电后前 6 s 内应保持设备静止。
+  - 新增静止零偏学习 `ahrs zaru on|off`（写入 flash，默认开启）：在连续静止窗口内以 60 s 时间常数（开机累计学习前 60 s 为 15 s）更新三轴在线零偏；存在持续慢于约 5 mrad/s 的极慢平稳转动或执行 `ahrs test` 前应关闭。
+  - 新增 `set_imu fuse on|off`（写入 flash，默认开启）：BMI270 角速度输出两级跟随 BMI088 与 AHRS 在线零偏，补偿上电后零偏跳变。
+  - 新增 `imu1 accel_cal` 加速度计六参数椭球拟合校准（见上文）。
+  - 串口帧格式、CAN ID 与编码、既有控制指令名保持不变；固件更新本身保留 flash 中已有的校准与输出配置。
 - `firmware_26-11-02.elf`
   - 角速度输出（UART 帧和 CAN）在全量程内都取低噪声 IMU（BMI270），其量程改为 ±2000°/s；不再在约 425°/s 以上与 BMI088 混合。高转速时角速度噪声明显降低。
   - 新增 `set_imu stop` / `set_imu start`（停流 / 起流，不写 flash），见上文。
