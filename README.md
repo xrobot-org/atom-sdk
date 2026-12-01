@@ -125,26 +125,26 @@ uart output enabled.
 # 第二个数字代表最近一次FSYNC事件的时间（微秒）
 # 第三个数字代表最近一次IMU数据时间戳（微秒）
 FSYNC:4 6685000 6690413
-# 当 fsync=4（输出）时，会额外显示输出分频参数（Div）
+# 当 fsync=4（输出）时，会额外显示输出分频参数（Div）和 FSYNC 输出开关（fsync_out）
 Div:10
+fsync_out:on
 # 这一行显示两次反馈数据的时间间隔，单位500us
 feedback delay:1
 # 这一行显示IMU数据帧的ID
 id:48
-# 这一行显示数据输出是否开启（见下文“停流 / 起流”，firmware_26-11-02 起）
-stream:on
 # 这一行显示角速度零偏跟随是否开启（firmware_26-12-01 起）
 fuse:on
+Online bias: [0.000000, 0.000000, 0.000000]
+Correction: [0.000000, 0.000000, 0.000000]
 
 Usage:
         set_delay  [time]  设置发送延时 1=500us
         set_div    [div]   设置clk_out(FSYNC)分频
         set_can_id [id]    设置can id
-        just_float         设置vofa+ just_float输出
         # accl/gyro/quat/eulr只对can模式发送有效
         enable/disable     [accl/gyro/quat/eulr/can/uart]
         fsync              [0: disable 1: rise 2: fall 3: both 4: output]           设置fsync模式
-        stop / start       停流 / 起流，不写 flash，起流时刻写入 sync
+        stop / start       停止 / 启动 FSYNC 输出（不写 flash）
         fuse               [on/off] 开关 BMI270 角速度零偏两级跟随（写入 flash，默认开启）
 ```
 
@@ -257,15 +257,13 @@ XRobot:/$ imu1 set_temp 45
 示例：`delay=2`（1ms），`div=5`  
 方波周期 = `500µs × 2 × 5 × 2 = 10ms`，即 **100Hz**。
 
-## **停流 / 起流（set_imu stop / start，firmware_26-11-02 起）**
+## **FSYNC 输出启停（set_imu stop / start，firmware_26-12-01 起）**
 
-不接 FSYNC 线时的第二种同步方式。这两条命令只改内存，不写 flash，可以反复使用；重新上电后总是按保存的设置输出。
+用于相机硬件同步流程中的触发起停控制。这两条命令只修改内存中的 FSYNC 输出使能开关，不写 flash；重新上电后按 flash 中保存的 `fsync` 配置输出，UART 和 CAN 的 IMU 数据流在整个过程中保持连续发送。
 
-- `set_imu stop`：停止输出（UART 和 CAN），IMU 数据和 FSYNC 照常更新。
-- `set_imu start`：记下收到命令时的微秒时间，从时间不早于它的第一个样本起恢复输出。这个时间比已记下的 FSYNC 事件新时，成为之后数据帧的 `Data.sync`，直到出现更新的 FSYNC 事件。
-- 用法：主机发 `set_imu stop`，清空数据串口的接收缓冲，再发 `set_imu start`；之后收到的帧里 `Data.sync` 就是 IMU 收到 `start` 时的时间。
-- 精度受 USB 命令延迟限制（约 1 ms 量级）；需要微秒级同步时使用 FSYNC。
-- 两次 `start` 之间请间隔至少 1 ms。
+- `set_imu stop`：仅在 `fsync=4` 时停止 **UART GH1.25 1 号脚（SYNC/FSYNC）** 的脉冲输出，将引脚拉低并清零分频计数与相位，返回 `fsync_out:off`。此时主机可停止相机触发并排空相机与接收端残留缓冲帧，UART/CAN IMU 数据流照常输出。
+- `set_imu start`：在 `fsync=4` 时恢复 FSYNC 脚方波输出，返回 `fsync_out:on`。恢复后先保持满一个 `div`（`500µs × delay × div`）的低电平，随后输出第一个 FSYNC 上升沿，并将该上升沿对应的传感器微秒时间记录为后续数据帧的 `Data.sync`（直到下一次上升沿更新），使首个恢复的相机触发帧与 `Data.sync` 一一对应。
+- 仅对 `fsync=4`（输出模式）有效，不用于外部边沿输入触发模式（`fsync=1/2/3`）。
 
 ---
 
@@ -281,7 +279,8 @@ IMU 采样结束到 FSYNC 输出**上升沿**需要约 **8.5µs**。
 
 因此可结合 `Data.sync` 与 `Data.time`，在 IMU 数据流中选择**距离相机采集时间中点最近**的 IMU 数据帧。
 
-此外，更改 `set_delay [delay]` 或 `set_div [div]` 均会在**当前周期结束后**生效，运行时更改不会导致相位偏移。  
+此外，更改 `set_delay [delay]` 会在当前发送周期结束后生效（若 FSYNC 正在输出，会影响正在进行的 FSYNC 周期）；更改 `set_div [div]` 会在当前 FSYNC 方波周期结束（输出变低）后或 `stop` 状态期间生效，运行时调整分频不会打断当前 FSYNC 半周期。
+
 因此可通过调整 `div`，并同时监控**相机帧时间差**与**IMU 数据时间差**（相对上一帧的 Δt）来对齐相机与 IMU 数据。
 
 ![sync](img/sync.png)
@@ -316,9 +315,9 @@ typedef struct __attribute__((packed)) {
 } Quaternion;
 
 typedef struct __attribute__((packed)) {
-  float yaw;
-  float pit;
   float rol;
+  float pit;
+  float yaw;
 } EulerAngles;
 
 typedef struct __attribute__((packed))
@@ -467,11 +466,13 @@ static void ProcessClassicCanPacket(uint32_t id, uint8_t *data) {
   - 新增高动态超量程恢复与静止判定：任一轴角速度达到 30 rad/s 时置位 `clipped`，当块均值角速度降至 5 rad/s 以下时启用 0.5 s 低通快速收敛（若恢复期间达到 34.5 rad/s，快速校正速率上限提升为 `max(2°/s, 误差 / 0.25 s)`）；静止判定条件为加速度模长（0.2 s 低通）在 1 g ± 20 mg 内且块均值角速度低于 0.05 rad/s 连续 1 s，超量程后首次进入静止时执行一步校正并清除 `clipped`。上电前 3 s 不发布姿态、前 6 s 为滑动平均初始化阶段，上电后前 6 s 内应保持设备静止。
   - 新增静止零偏学习 `ahrs zaru on|off`（写入 flash，默认开启）：在连续静止窗口内以 60 s 时间常数（开机累计学习前 60 s 为 15 s）更新三轴在线零偏；存在持续慢于约 5 mrad/s 的极慢平稳转动或执行 `ahrs test` 前应关闭。
   - 新增 `set_imu fuse on|off`（写入 flash，默认开启）：BMI270 角速度输出两级跟随 BMI088 与 AHRS 在线零偏，补偿上电后零偏跳变。
+  - 修正 `set_imu stop` / `set_imu start` 语义：改为仅控制 `fsync=4` 下的 FSYNC 引脚脉冲输出启停与相位复位（不写 flash），UART/CAN IMU 数据流保持连续输出。
+  - 修复 `set_imu fsync <mode>` 传入非法模式时虽然报错但仍写入 flash 的问题，同时移除 `set_imu` 帮助中未实现的 `just_float` 提示，并补齐 CAN 模式与 UART 模式一致的 FSYNC 上升沿 `sync` 时间戳更新。
   - 新增 `imu1 accel_cal` 加速度计六参数椭球拟合校准（见上文）。
   - 串口帧格式、CAN ID 与编码、既有控制指令名保持不变；固件更新本身保留 flash 中已有的校准与输出配置。
 - `firmware_26-11-02.elf`
   - 角速度输出（UART 帧和 CAN）在全量程内都取低噪声 IMU（BMI270），其量程改为 ±2000°/s；不再在约 425°/s 以上与 BMI088 混合。高转速时角速度噪声明显降低。
-  - 新增 `set_imu stop` / `set_imu start`（停流 / 起流，不写 flash），见上文。
+  - 新增 `set_imu stop` / `set_imu start`（该版本为停/起 UART 与 CAN 数据流，不写 flash；`firmware_26-12-01` 起改为仅控制 FSYNC 引脚输出，见上文）。
   - 修复：输出线程偶尔落后时，同一个样本会连续发两帧（时间戳相同）。现在改为跳过，不再重复。
   - 修复：BMI270 的 SPI 偶发卡死后数据不再更新、直到复位的问题。
   - 底层改用新版 LibXR。帧格式、CAN ID 与编码、命令名和参数不变；`ahrs set_location` / `set_offset` 不再接受科学计数法（如 `1e3`）。长命令（如 `cali`）执行期间，主机若继续向命令串口写入，写操作可能阻塞到命令结束，主机脚本请为串口设置写超时。
